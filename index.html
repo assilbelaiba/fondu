@@ -10,7 +10,6 @@
 :root {
   color-scheme: dark;
   --on: #00ff41;                 /* matrix green */
-  --off: #0b3d1a;
   --text: #fff;
   --line: inset 0 0 0 1px #fff;  /* thin white outline */
   --rec: #ff2a2a;
@@ -59,24 +58,22 @@ h1 svg:nth-child(3) { fill: var(--on); clip-path: inset(64% 0 18% 0); transform:
 .big:active { background: var(--on); color: #000; transform: translateX(6px); }
 
 /* Camera: black tabs on the picture, nothing else */
-.top { position: absolute; inset: 0 0 auto; display: flex; justify-content: space-between; padding-top: env(safe-area-inset-top); }
-.top button { min-width: 58px; min-height: 46px; background: #000; color: #a8a8a8; }
-.top [aria-pressed=true], #time { color: var(--on); }
-.top [aria-pressed=true] { text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 6px; }
-#clock { position: absolute; top: env(safe-area-inset-top); left: 50%; transform: translateX(-50%); min-height: 46px; padding: 0 12px; display: grid; place-items: center; background: #000; color: #ff6b6b; font-variant-numeric: tabular-nums; }
+#flip { position: absolute; top: env(safe-area-inset-top); right: 0; width: 52px; height: 52px; display: grid; place-items: center; background: #000; }
+#flip svg { width: 24px; height: 24px; }
+#clock { position: absolute; top: env(safe-area-inset-top); left: 0; min-height: 52px; padding: 0 12px; display: grid; place-items: center; background: #000; color: #ff6b6b; font-variant-numeric: tabular-nums; }
 .bottom { position: absolute; inset: auto 0 0; padding-bottom: env(safe-area-inset-bottom); }
 #hint { margin: 0 0 14px; padding: 0 16px; text-align: center; }
 #hint span { background: #000; padding: 3px 7px; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
 .row { display: grid; grid-template-columns: 76px 1fr 76px; gap: 8px; height: 84px; padding: 8px; background: #000; }
 .side { display: grid; place-items: center; box-shadow: var(--line); }
-.side svg { width: 24px; height: 24px; }
+.side:disabled { color: #757575; box-shadow: inset 0 0 0 1px #4a4a4a; cursor: default; }
+.side:active:enabled { background: #fff; color: #000; }
 #rec i { width: 18px; height: 18px; background: var(--rec); }
 #rec[aria-pressed=true] i { animation: blink 1s steps(1) infinite; }
 @keyframes blink { 50% { opacity: .25; } }
-/* While the melt runs, the green drains out of the button in blocks (--left goes 1 to 0) */
-#main { --left: 1; background: #000; box-shadow: var(--line); font-size: 20px; }
-#main.busy { background: linear-gradient(90deg, #008f2a calc(round(up, var(--left), .05) * 100%), var(--off) 0); }
-#main:active span { display: inline-block; transform: translateX(8px); }
+/* Green only while the picture is held frozen */
+#main { background: #000; box-shadow: var(--line); font-size: 20px; touch-action: none; -webkit-touch-callout: none; }
+#main.on { background: var(--on); color: #000; }
 
 #clip { position: absolute; inset: 0; background: #000; display: flex; flex-direction: column; gap: 10px; padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom); }
 #clip video { flex: 1; min-height: 0; width: 100%; background: #000; object-fit: contain; }
@@ -99,22 +96,16 @@ h1 svg:nth-child(3) { fill: var(--on); clip-path: inset(64% 0 18% 0); transform:
   </section>
 
   <section id="ui" hidden>
-    <div class="top">
-      <div role="group" aria-label="Transition type">
-        <button id="modeLive" aria-pressed="true">live</button>
-        <button id="modeCut" aria-pressed="false">cut</button>
-      </div>
-      <button id="time" aria-label="Melt length">6s</button>
-    </div>
+    <button id="flip" aria-label="Switch camera">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="square"><path d="M20 11a8 8 0 0 0-14.5-4.6L3 9M3 4v5h5M4 13a8 8 0 0 0 14.5 4.6L21 15M21 20v-5h-5"/></svg>
+    </button>
     <div id="clock" hidden>0:00</div>
     <div class="bottom">
       <p id="hint" aria-live="polite"><span></span></p>
       <div class="row">
         <button id="rec" class="side" aria-label="Record" aria-pressed="false"><i></i></button>
-        <button id="main"><span>melt</span></button>
-        <button id="flip" class="side" aria-label="Switch camera">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 0 0-14.5-4.6L3 9M3 4v5h5M4 13a8 8 0 0 0 14.5 4.6L21 15M21 20v-5h-5"/></svg>
-        </button>
+        <button id="main"><span>freeze</span></button>
+        <button id="clean" class="side" disabled>clean</button>
       </div>
     </div>
   </section>
@@ -144,7 +135,8 @@ const canvas = $('view'), cam = $('cam');
      1. cur     copy the camera frame, cropped to 9:16
      2. luma    make a small grey copy (faster to compare)
      3. motion  for each block, find where it was in the previous frame
-     4. melt    move the OLD picture's pixels using those movements
+     4. melt    nothing moved? stay frozen. Something moved? push the frozen
+                picture along with it, and let the new scene break through
      5. show    draw the result on the page
    ===================================================================== */
 const COLS = 36, ROWS = 64;            // number of blocks
@@ -212,47 +204,40 @@ void main() {
   o = vec4((best * 2. + 128.) / 255., clamp(low / 36. * 4., 0., 1.), clamp(spread * 12., 0., 1.));
 }`,
 
-  // Plain areas (sky, walls) give no clue about movement, so they follow their neighbours.
+  // Plain areas (sky, walls) give no clue about movement, so they copy their neighbours,
+  // but only when most of the neighbourhood moves. Otherwise they stay frozen.
   share: `uniform sampler2D raw;
 void main() {
   ivec2 b = ivec2(gl_FragCoord.xy), last = ivec2(size) - 1;
-  vec4 me = texelFetch(raw, b, 0); vec3 sum = vec3(0.);
+  vec4 me = texelFetch(raw, b, 0); vec2 own = round(me.xy * 255. - 128.);
+  vec2 sum = vec2(0.); float moving = 0., all = 1e-5;
   for (int y = -4; y <= 4; y++) for (int x = -4; x <= 4; x++) {
-    vec4 n = texelFetch(raw, clamp(b + ivec2(x, y) * 3, ivec2(0), last), 0);
-    float w = n.a * n.a * exp(-float(x * x + y * y) * .12) + 1e-5;
-    sum += vec3((n.xy * 255. - 128.) * w, w);
+    vec4 n = texelFetch(raw, clamp(b + ivec2(x, y) * 2, ivec2(0), last), 0);
+    vec2 v = round(n.xy * 255. - 128.);
+    float w = n.a * n.a * exp(-float(x * x + y * y) * .12);
+    all += w;
+    if (v != vec2(0.)) { sum += v * w; moving += w; }
   }
-  vec2 v = mix(sum.xy / sum.z, me.xy * 255. - 128., smoothstep(.08, .3, me.a));
+  vec2 v = own;
+  if (me.a < .2) v = moving / all > .6 ? sum / moving : vec2(0.);
   o = vec4((round(v) + 128.) / 255., me.b, 1.);
 }`,
 
   melt: `uniform sampler2D old, now, before, moves;
-uniform float progress, detail;        // progress: 0 = just started, 1 = finished
-float hash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
-float patches(vec2 p) {                // smooth noise, so scene B returns in patches
-  vec2 i = floor(p), f = fract(p); f = f * f * (3. - 2. * f);
-  return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x),
-             mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
-}
 void main() {
   ivec2 p = ivec2(gl_FragCoord.xy), last = ivec2(size) - 1;
-  ivec2 block = p * ${COLS} / int(size.x);
-  vec4 m = texelFetch(moves, block, 0);
-  vec2 v = round(m.xy * 255. - 128.) * size.x / 360.;
-  ivec2 from = clamp(p + ivec2(round(v)), ivec2(0), last);
+  vec4 m = texelFetch(moves, p * ${COLS} / int(size.x), 0);
+  ivec2 v = ivec2(round(round(m.xy * 255. - 128.) * size.x / 360.));
+  ivec2 from = p + v, safe = clamp(from, ivec2(0), last);
 
   vec3 fresh = texelFetch(now, p, 0).rgb;
-  vec3 moved = texelFetch(old, from, 0).rgb;              // the melt itself
-  vec3 change = fresh - texelFetch(before, from, 0).rgb;  // what movement can't explain
-  change *= smoothstep(.03, .12, max(max(abs(change.r), abs(change.g)), abs(change.b)));
-  vec3 c = moved + change * detail;
+  vec3 moved = texelFetch(old, safe, 0).rgb;               // the frozen picture, pushed along (its edges stretch)
+  vec3 change = fresh - texelFetch(before, safe, 0).rgb;   // what movement can't explain
+  float size1 = max(max(abs(change.r), abs(change.g)), abs(change.b));
+  vec3 c = moved + change * smoothstep(.05, .14, size1);   // tiny changes are camera noise: ignore
+  c = mix(c, fresh, smoothstep(.12, .45, size1) * .6);     // big changes: the new scene breaks through
 
-  float err = m.b / 4.;
-  if (err > mix(.35, .05, progress)) c = fresh;           // block matched nothing: use the new scene
-  // Near the end the new scene soaks in, patch by patch
-  float order = patches(vec2(block) / 7.) * .8 + hash(vec2(block)) * .12;
-  float soak = smoothstep(order, order + .2, (progress - .45) * 2.1);
-  c = mix(c, fresh, soak * .16);
+  if (m.b / 4. > .06) c = fresh;                           // this block matched nothing in the last frame
   o = vec4(clamp(c, 0., 1.), 1.);
 }`,
 
@@ -321,8 +306,8 @@ class Engine {
     }
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
-  // Process one frame. phase: 'clean', 'aim' or 'melt'
-  frame(source, sw, sh, { mirror = false, phase = 'clean', progress = 0 }) {
+  // Process one frame. phase: 'clean', 'frozen' or 'melt'
+  frame(source, sw, sh, { mirror = false, phase = 'clean' }) {
     const gl = this.gl;
     [this.now, this.before] = [this.before, this.now];
     [this.lumaNow, this.lumaBefore] = [this.lumaBefore, this.lumaNow];
@@ -340,55 +325,50 @@ class Engine {
     } else if (phase === 'melt' && !this.fresh) {
       this.run('motion', this.raw, { now: this.lumaNow, before: this.lumaBefore });
       this.run('share', this.moves, { raw: this.raw });
-      this.run('melt', this.spare, { old: this.out, now: this.now, before: this.before, moves: this.moves, progress, detail: .55 });
+      this.run('melt', this.spare, { old: this.out, now: this.now, before: this.before, moves: this.moves });
       [this.out, this.spare] = [this.spare, this.out];
     }
     this.fresh = false;
-    // While aiming, show the live camera with the held scene as a ghost on top
-    this.run('show', null, phase === 'aim' ? { src: this.now, over: this.out, ghost: .4 } : { src: this.out, over: this.out, ghost: 0 });
+    // While frozen, show the live camera faintly through the frozen picture so you can aim
+    this.run('show', null, phase === 'frozen' ? { src: this.now, over: this.out, ghost: .65 } : { src: this.out, over: this.out, ghost: 0 });
   }
 }
 
 /* =====================================================================
    PART 2: APP STATE
-   clean -> melt -> clean          (Live)
-   clean -> aim -> melt -> clean   (Cut)
+
+   clean  --press-->  frozen  --let go-->  melt  --clean button-->  clean
+                        ^------ press again ------'
    ===================================================================== */
-const TIMES = [3, 6, 12, Infinity];
-const app = { screen: 'start', phase: 'clean', mode: 'live', time: 6, progress: 0, facing: 'environment', stream: null, rec: null };
+const app = { screen: 'start', phase: 'clean', facing: 'environment', stream: null, rec: null };
 let engine;
 
 const HINTS = {   // short on purpose: the picture is the interface
-  live: { clean: 'tap melt, then move to something else', melt: 'keep moving' },
-  cut: { clean: 'frame scene 1, tap grab', aim: 'aim at scene 2, tap melt', melt: 'keep moving' },
+  clean: 'hold to freeze',
+  frozen: 'aim at the next thing, let go',
+  melt: 'movement unpacks it',
 };
 const hint = text => { $('hint').firstElementChild.textContent = text; };
-function refresh() {
-  const { mode, phase } = app;
-  const label = phase === 'melt' ? 'clean' : mode === 'cut' && phase === 'clean' ? 'grab' : 'melt';
-  $('main').firstElementChild.textContent = label;
-  $('main').classList.toggle('busy', phase === 'melt');
-  $('main').style.setProperty('--left', 1);
-  hint(phase === 'aim' && app.rec ? 'recording paused. aim at scene 2, tap melt' : HINTS[mode][phase]);
-  $('modeLive').setAttribute('aria-pressed', mode === 'live');
-  $('modeCut').setAttribute('aria-pressed', mode === 'cut');
-  $('time').textContent = app.time === Infinity ? '∞' : `${app.time}s`;
-}
 function setPhase(phase) {
-  app.phase = phase; app.progress = 0;
-  // Skipping the aiming part is what makes a clean cut in the recorded clip
-  if (app.rec?.state === 'recording' && phase === 'aim') { app.rec.pause(); pauseClock(); }
-  if (app.rec?.state === 'paused' && phase !== 'aim') { app.rec.resume(); resumeClock(); }
-  refresh();
+  app.phase = phase;
+  // Recording skips the frozen part, so the clip cuts straight from scene 1 to the melt
+  if (app.rec?.state === 'recording' && phase === 'frozen') { app.rec.pause(); pauseClock(); }
+  if (app.rec?.state === 'paused' && phase !== 'frozen') { app.rec.resume(); resumeClock(); }
+  $('main').firstElementChild.textContent = phase === 'frozen' ? 'let go' : 'freeze';
+  $('main').classList.toggle('on', phase === 'frozen');
+  $('clean').disabled = phase === 'clean';
+  hint(HINTS[phase]);
 }
-$('main').onclick = () => {
-  if (app.phase === 'melt') setPhase('clean');
-  else if (app.mode === 'cut' && app.phase === 'clean') setPhase('aim');
-  else setPhase('melt');
-};
-$('modeLive').onclick = () => { app.mode = 'live'; setPhase('clean'); };
-$('modeCut').onclick = () => { app.mode = 'cut'; setPhase('clean'); };
-$('time').onclick = () => { app.time = TIMES[(TIMES.indexOf(app.time) + 1) % TIMES.length]; refresh(); };
+// Press = freeze, let go = unpack. A quick tap does both at once.
+const press = () => { if (app.screen === 'camera') setPhase('frozen'); };
+const letGo = () => { if (app.phase === 'frozen') setPhase('melt'); };
+$('main').onpointerdown = e => { if (e.button) return; $('main').setPointerCapture(e.pointerId); press(); };
+$('main').onpointerup = $('main').onpointercancel = $('main').onlostpointercapture = letGo;
+$('main').onkeydown = e => { if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) { e.preventDefault(); press(); } };
+$('main').onkeyup = e => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); letGo(); } };
+$('main').onblur = letGo;
+document.oncontextmenu = e => e.preventDefault();   // no pop-up menu on a long press
+$('clean').onclick = () => setPhase('clean');
 
 /* =====================================================================
    PART 3: CAMERA
@@ -466,8 +446,7 @@ function startRecording() {
   $('clock').textContent = '0:00'; $('clock').hidden = false;
   clockTimer = setInterval(() => { const s = seconds(); $('clock').textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; }, 250);
   $('rec').setAttribute('aria-pressed', true); $('rec').setAttribute('aria-label', 'Stop recording');
-  if (app.phase === 'aim') { rec.pause(); pauseClock(); }
-  refresh();
+  if (app.phase === 'frozen') { rec.pause(); pauseClock(); }
 }
 function stopRecording() {
   if (!app.rec) return;
@@ -550,7 +529,8 @@ let demoScene = -1, demoDone = false;
 function demoFrame(ms) {
   if (still && demoDone) return;
   const t = ms / 1000, n = Math.floor(t / 5) % SCENES.length;
-  if (n !== demoScene) { engine.fresh = true; app.phase = demoScene < 0 ? 'clean' : 'melt'; app.progress = 0; demoScene = n; }
+  if (n !== demoScene) { engine.fresh = true; app.phase = demoScene < 0 ? 'clean' : 'melt'; demoScene = n; }
+  if (t % 5 > 4.3) app.phase = 'clean';
   SCENES[n](t);
   engine.frame(demo, 360, 640, app);
   demoDone = true;
@@ -570,15 +550,9 @@ function loop(ms) {
   const dt = ms - last;
   if (dt < 30 || document.hidden || app.screen === 'clip') return;
   last = ms;
-  if (app.phase === 'melt') {
-    const limit = app.screen === 'start' ? 4 : app.time;
-    app.progress += Math.min(dt, 100) / 1000 / limit;     // endless: divides by Infinity, so stays 0
-    if (app.screen === 'camera') $('main').style.setProperty('--left', Math.max(0, 1 - app.progress));
-    if (app.progress >= 1) app.screen === 'camera' ? setPhase('clean') : (app.phase = 'clean');
-  }
   if (app.screen === 'start') return demoFrame(ms);
   if (cam.readyState < 2 || !cam.videoWidth) return;
-  engine.frame(cam, cam.videoWidth, cam.videoHeight, { phase: app.phase, progress: app.progress, mirror: app.facing === 'user' });
+  engine.frame(cam, cam.videoWidth, cam.videoHeight, { phase: app.phase, mirror: app.facing === 'user' });
 
   // On a slow phone, halve the picture size (never in the middle of a clip or a melt)
   slow = dt > 55 ? slow + 1 : Math.max(0, slow - 1);
