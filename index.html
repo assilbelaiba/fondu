@@ -36,6 +36,8 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--on); outline-of
 /* While frozen it becomes the viewfinder. It sits above the canvas, so it is never recorded */
 #cam.aim { top: calc(64px + env(safe-area-inset-top)); left: 12px; width: 27%; height: auto; aspect-ratio: 9 / 16; object-fit: cover; opacity: 1; outline: 1px solid #fff; }
 #cam.selfie { transform: scaleX(-1); }
+/* The frozen picture, see-through, on top of the viewfinder: match your hand or object to it */
+#ghost { position: absolute; top: calc(64px + env(safe-area-inset-top)); left: 12px; width: 27%; aspect-ratio: 9 / 16; opacity: .45; pointer-events: none; }
 
 /* Start: a title that tears, one line, one button */
 #start { position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: flex-end; padding: 0 20px calc(24px + env(safe-area-inset-bottom)); background: linear-gradient(transparent 40%, #000 78%); }
@@ -89,6 +91,7 @@ h1 svg:nth-child(3) { fill: var(--on); clip-path: inset(64% 0 18% 0); transform:
 <main id="stage">
   <canvas id="view" aria-label="Camera picture with the melting effect"></canvas>
   <video id="cam" playsinline muted autoplay aria-hidden="true"></video>
+  <canvas id="ghost" width="216" height="384" aria-hidden="true" hidden></canvas>
 
   <section id="start">
     <h1 id="title" aria-label="fondu"></h1>
@@ -308,12 +311,13 @@ void main() {
   rest: PACK + `uniform sampler2D past, settled; uniform float restart, gain, whole;
 void main() {
   vec2 r = (restart > .5 ? vec2(0.) : unpack(texelFetch(past, ivec2(0), 0)).xy) + unpack(texelFetch(settled, ivec2(0), 0)).xy * gain;
-  o = pack(whole > .5 ? r - floor(r + .5) : r, 0.);
+  // whole: keep only the leftover. Otherwise glide to the nearest whole pixel, where it is sharpest.
+  o = pack(whole > .5 ? r - floor(r + .5) : mix(r, floor(r + .5), (1. - gain) * .3), 0.);
 }`,
 
   // One single pixel with two answers: how the whole view sways right now (precise to a small
   // part of a pixel), and how "open" the melt is. Once open, it never closes again.
-  settle: PACK + `uniform sampler2D past, trail, moves, now, before; uniform float restart, tiny, ease;
+  settle: PACK + `uniform sampler2D past, trail, camera, moves, now, before; uniform float restart, tiny, ease;
 void main() {
   // Tiny sway: compare how the light changed with how steep the picture is at 6,000 points
   float xx = 1e-4, yy = 1e-4, xy = 0., xt = 0., yt = 0.;
@@ -336,24 +340,42 @@ void main() {
   if (moving > ${COLS * ROWS / 2}. && length(sum / moving) > 4.) sway = sum / moving;
   sway *= min(1., 12. / max(length(sway), 1e-3));
   sway *= length(sway) < .06 ? 0. : ease;                  // ease: starts softly after the cut
-  float open = smoothstep(12., 48., far / ${COLS * ROWS}.);          // in pixels, on a picture 720 wide
+  far = far / ${COLS * ROWS}. + length(unpack(texelFetch(camera, ivec2(0), 0)).xy);
+  float open = smoothstep(12., 48., far);                  // in pixels, on a picture 720 wide
   o = pack(sway, restart > .5 ? 0. : max(open, unpack(texelFetch(past, ivec2(0), 0)).z));
 }`,
 
-  // How far has the scene moved in each big block since the cut?
-  trail: PACK + `uniform sampler2D past, moves, settled; uniform float restart;
+  // One pixel: how far the phone itself has travelled since the cut, and whether the whole view is moving.
+  camera: PACK + `uniform sampler2D past, moves, settled; uniform float restart;
 void main() {
-  ivec2 b = ivec2(gl_FragCoord.xy);
-  vec2 sum = restart > .5 ? vec2(0.) : unpack(texelFetch(past, b, 0)).xy;
-  vec2 v = unpack(texelFetch(moves, b * ${FINE_COLS} / ${COLS} + 1, 0)).xy;
-  if (v == vec2(0.)) v = unpack(texelFetch(settled, ivec2(0), 0)).xy;
-  o = pack(sum + v, 0.);
+  float moving = 0.;
+  for (int y = 0; y < ${ROWS / 2}; y++) for (int x = 0; x < ${COLS / 2}; x++)
+    if (unpack(texelFetch(moves, ivec2(x, y) * ${2 * FINE_COLS} / ${COLS} + 2, 0)).xy != vec2(0.)) moving += ${(4 / (COLS * ROWS)).toFixed(8)};
+  vec3 was = restart > .5 ? vec3(0.) : unpack(texelFetch(past, ivec2(0), 0));
+  o = pack(was.xy + unpack(texelFetch(settled, ivec2(0), 0)).xy, mix(was.z, moving, .2));
 }`,
 
-  melt: PACK + `uniform sampler2D old, now, before, moves, settled, rest; uniform vec2 dither;
+  // For each big block: how far it moved compared to the rest of the view (that finds hands and
+  // objects), and the total distance it travelled (that decides when it returns to normal).
+  trail: PACK + `uniform sampler2D past, moves, settled; uniform float restart, tick;
+void main() {
+  ivec2 b = ivec2(gl_FragCoord.xy);
+  vec3 was = restart > .5 ? vec3(0.) : unpack(texelFetch(past, b, 0));
+  vec2 sway = unpack(texelFetch(settled, ivec2(0), 0)).xy, v = unpack(texelFetch(moves, b * ${FINE_COLS} / ${COLS} + 1, 0)).xy;
+  if (v == vec2(0.) || length(v - sway) < 1.5) v = sway;   // nothing measured, or just a measuring error
+  if (restart > .5) v = sway = vec2(0.);
+  o = pack(was.xy + v - sway, floor((was.z + length(v) / 800.) * 255. + tick) / 255.);
+}`,
+
+  melt: PACK + `uniform sampler2D old, now, before, moves, settled, rest, trail, camera; uniform vec2 dither; uniform float late;
 const ivec2 GRID = ivec2(${FINE_COLS}, ${FINE_ROWS});
 vec3 move(ivec2 b) { return unpack(texelFetch(moves, clamp(b, ivec2(0), GRID - 1), 0)); }
 const vec3 GREY = vec3(.299, .587, .114);
+float hash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+float cloud(vec2 p) {                  // smooth noise: soft patches
+  vec2 i = floor(p), f = fract(p); f = f * f * (3. - 2. * f);
+  return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + 1.), f.x), f.y);
+}
 void main() {
   ivec2 p = ivec2(gl_FragCoord.xy), last = ivec2(size) - 1;
   // Blend the movement of the four nearest blocks, unless they belong to different objects
@@ -368,7 +390,15 @@ void main() {
   float apart = distance(near.xy, hand.xy);
   for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++)   // a few odd blocks are not a hand
     apart = min(apart, distance(move(ivec2(g) + ivec2(x, y) * 2).xy, hand.xy));
-  float open = max(hand.z, smoothstep(5., 9., apart));
+  vec3 gone = unpack(texelFetch(trail, p * ${COLS} / int(size.x), 0));
+  float quiet = 1. - smoothstep(.3, .55, unpack(texelFetch(camera, ivec2(0), 0)).z);  // 1 = the phone is still
+  float through = length(gone.xy);                         // did something move through here?
+  for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {   // only if the blocks around agree
+    ivec2 n = clamp(p * ${COLS} / int(size.x) + ivec2(x, y), ivec2(0), ivec2(${COLS - 1}, ${ROWS - 1}));
+    through = min(through, length(unpack(texelFetch(trail, n, 0)).xy));
+  }
+  float object = smoothstep(12., 40., through);
+  float open = max(max(hand.z, smoothstep(5., 9., apart)), object);
   vec2 jump = floor(v * size.x / 720. + dither);
   if (open == 0.) jump = floor(unpack(texelFetch(rest, ivec2(0), 0)).xy + hand.xy + .5) * size.x / 720.;
 
@@ -388,18 +418,40 @@ void main() {
   y += dy * smoothstep(mix(.16, .05, clear), mix(.4, .12, clear), abs(dy)) * open;
   tint += dt * smoothstep(.08, .2, max(max(abs(dt.r), abs(dt.g)), abs(dt.b))) * .3 * open;   // tint: only a little
   y = mix(y, yFresh, shown * .9);                          // shown: a part that was hidden until now
-  tint = mix(tint, tFresh, shown * .12);
+  tint = mix(tint, tFresh, shown * mix(.12, .22, quiet));
+
+  // Return to normal. Behind a moving hand: soon. When the phone moves: slowly, after a long way.
+  // Everywhere else: after a while (late goes 0 to 1), and only in some soft patches, about half.
+  // Shape comes back faster than colour, so what a hand uncovers is clear but still stained.
+  float wiped = object * quiet, heal = max(wiped * .05, smoothstep(.25, 1., gone.z) * smoothstep(.5, 3., length(near.xy)) * .03 * hand.z);
+  float patchy = 1. - smoothstep(.42, .58, cloud(gl_FragCoord.xy * 720. / size.x / 110.) * .7 + cloud(gl_FragCoord.xy * 720. / size.x / 38.) * .2 + hash(floor(g)) * .1);
+  heal = max(heal, patchy * late * hand.z * .025);
+  y = mix(y, yFresh, heal);
+  tint = mix(tint, tFresh, min(heal, max(wiped * .012, heal * (1. - wiped))));
+  float grain = heal > 0. ? (hash(vec2(p) + dither * 91.) - .5) / 255. : 0.;   // lets tiny steps add up
 
   vec3 c = from == safe || hand.z < .3 ? y + tint : fresh; // new scenery enters from the edges, once open
-  o = vec4(clamp(c, 0., 1.), 1.);
+  o = vec4(clamp(c + grain, 0., 1.), 1.);
 }`,
 
+  // While settled, the picture sits between pixels. Plain blending would blur it, so this uses a
+  // sharper recipe (bicubic: 16 neighbours, some counted negatively).
   show: PACK + `uniform sampler2D src, rest, settled; uniform float swaying;
+vec4 weights(float t) {
+  const float a = -.8;                 // more negative = sharper
+  return vec4(a * t * (1. - t) * (1. - t), ((a + 2.) * t - a - 3.) * t * t + 1., ((-(a + 2.) * t + 2. * a + 3.) * t - a) * t, a * t * t * (1. - t));
+}
 void main() {
-  vec2 uv = gl_FragCoord.xy / size; uv.y = 1. - uv.y;
-  if (swaying > .5) uv += unpack(texelFetch(rest, ivec2(0), 0)).xy / vec2(720., 1280.)
-    * (swaying > 1.5 ? 1. : step(unpack(texelFetch(settled, ivec2(0), 0)).z, 0.));   // only until it opens
-  o = vec4(texture(src, uv).rgb, 1.);
+  vec2 at = vec2(gl_FragCoord.x, size.y - gl_FragCoord.y) - .5, shift = vec2(0.);
+  if (swaying > 1.5 || (swaying > .5 && unpack(texelFetch(settled, ivec2(0), 0)).z == 0.))
+    shift = unpack(texelFetch(rest, ivec2(0), 0)).xy * size.x / 720.;
+  if (shift == vec2(0.)) { o = vec4(texelFetch(src, ivec2(round(at)), 0).rgb, 1.); return; }
+  at += shift;
+  ivec2 i = ivec2(floor(at)), last = ivec2(size) - 1; vec4 wx = weights(fract(at.x)), wy = weights(fract(at.y));
+  vec3 c = vec3(0.);
+  for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++)
+    c += texelFetch(src, clamp(i + ivec2(x, y) - 1, ivec2(0), last), 0).rgb * wx[x] * wy[y];
+  o = vec4(clamp(c, 0., 1.), 1.);
 }`,
 };
 
@@ -445,10 +497,11 @@ class Engine {
     this.trail = this.texture(COLS, ROWS); this.trailSpare = this.texture(COLS, ROWS);
     this.calm = this.texture(FINE_COLS, FINE_ROWS);
     this.rest = this.texture(1, 1); this.restSpare = this.texture(1, 1);
+    this.camera = this.texture(1, 1); this.cameraSpare = this.texture(1, 1);
     this.settled = this.texture(1, 1); this.settledSpare = this.texture(1, 1);
     this.moves = this.texture(COLS, ROWS); this.raw = this.texture(COLS, ROWS);
     this.all = [this.now, this.before, this.out, this.spare, this.lumaNow, this.lumaBefore, this.moves, this.raw, this.bigNow, this.bigBefore, this.fine,
-      this.trail, this.trailSpare, this.settled, this.settledSpare, this.calm, this.rest, this.restSpare];
+      this.trail, this.trailSpare, this.settled, this.settledSpare, this.calm, this.rest, this.restSpare, this.camera, this.cameraSpare];
     this.since = 0;                    // frames since the cut
     this.fresh = true;                 // true = there is no previous frame to compare with
   }
@@ -488,7 +541,7 @@ class Engine {
     if (phase === 'clean') {
       this.run('cur', this.out, { src: this.now, crop: [1, 1], mirror: 1 });
       // Keep measuring the sway, so freezing can continue it
-      this.run('settle', this.settledSpare, { past: this.settled, trail: this.trail, moves: this.calm, now: this.lumaNow, before: this.fresh ? this.lumaNow : this.lumaBefore, restart: 1, tiny: 1, ease: 1 });
+      this.run('settle', this.settledSpare, { past: this.settled, trail: this.trail, camera: this.camera, moves: this.calm, now: this.lumaNow, before: this.fresh ? this.lumaNow : this.lumaBefore, restart: 1, tiny: 1, ease: 1 });
       [this.settled, this.settledSpare] = [this.settledSpare, this.settled];
       this.frozen = 0;
     } else if (phase === 'frozen') {
@@ -498,14 +551,16 @@ class Engine {
       this.run('share', this.moves, { raw: this.raw });
       this.run('fine', this.fine, { now: this.bigNow, before: this.bigBefore, coarse: this.moves });
       this.run('calm', this.calm, { moves: this.fine });
-      const restart = this.since === JOLT + 1 ? 1 : 0;
-      this.run('settle', this.settledSpare, { past: this.settled, trail: this.trail, moves: this.calm, now: this.lumaNow, before: this.lumaBefore, restart, tiny: 0, ease: Math.min(1, (this.since - JOLT) / 10) });
+      const starting = this.since < JOLT + 10 ? 1 : 0;
+      this.run('settle', this.settledSpare, { past: this.settled, trail: this.trail, camera: this.camera, moves: this.calm, now: this.lumaNow, before: this.lumaBefore, restart: starting, tiny: 0, ease: Math.min(1, (this.since - JOLT) / 10) });
       [this.settled, this.settledSpare] = [this.settledSpare, this.settled];
-      this.run('trail', this.trailSpare, { past: this.trail, moves: this.calm, settled: this.settled, restart });
+      this.run('camera', this.cameraSpare, { past: this.camera, moves: this.calm, settled: this.settled, restart: starting });
+      [this.camera, this.cameraSpare] = [this.cameraSpare, this.camera];
+      this.run('trail', this.trailSpare, { past: this.trail, moves: this.calm, settled: this.settled, restart: starting, tick: Math.random() });
       [this.trail, this.trailSpare] = [this.trailSpare, this.trail];
       this.count = (this.count || 0) + 1;
       const dither = [this.count * .754877666 % 1, this.count * .569840291 % 1];
-      this.run('melt', this.spare, { old: this.out, now: this.now, before: this.before, moves: this.calm, settled: this.settled, rest: this.rest, dither });
+      this.run('melt', this.spare, { old: this.out, now: this.now, before: this.before, moves: this.calm, settled: this.settled, rest: this.rest, trail: this.trail, camera: this.camera, dither, late: Math.min(1, Math.max(0, (this.since / 30 - 5) / 5)) });   // from 5 to 10 seconds
       this.keepRest(0, 1, 1);
       [this.out, this.spare] = [this.spare, this.out];
     }
@@ -530,7 +585,7 @@ let engine;
 
 const HINTS = {   // short on purpose: the picture is the interface
   clean: 'hold to freeze',
-  frozen: 'aim with the small view, let go',
+  frozen: 'match the small view, let go',
   melt: 'now move to reveal it',
 };
 const hint = text => { $('hint').firstElementChild.textContent = text; };
@@ -539,6 +594,8 @@ function setPhase(phase) {
   if (phase === 'frozen') app.frozenAt = performance.now();
   $('main').firstElementChild.textContent = phase === 'frozen' ? 'let go' : 'freeze';
   $('main').classList.toggle('on', phase === 'frozen');
+  if (phase === 'frozen') $('ghost').getContext('2d').drawImage(canvas, 0, 0, 216, 384);
+  $('ghost').hidden = phase !== 'frozen';
   cam.className = phase === 'frozen' ? (app.facing === 'user' ? 'aim selfie' : 'aim') : '';
   $('clean').disabled = phase === 'clean';
   hint(HINTS[phase]);
