@@ -1,0 +1,597 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fondu</title>
+<meta name="description" content="Make one scene melt into the next, live with your phone camera.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<style>
+:root {
+  color-scheme: dark;
+  --on: #00ff41;                 /* matrix green */
+  --off: #0b3d1a;
+  --text: #fff;
+  --line: inset 0 0 0 1px #fff;  /* thin white outline */
+  --rec: #ff2a2a;
+}
+* { box-sizing: border-box; border-radius: 0; }
+html, body { height: 100%; margin: 0; overflow: hidden; background: #000; }
+body {
+  color: var(--text);
+  font: 400 14px/1.5 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  -webkit-user-select: none; user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+}
+[hidden] { display: none !important; }
+button { font: inherit; color: inherit; border: 0; padding: 0; background: none; cursor: pointer; touch-action: manipulation; }
+button:focus-visible, a:focus-visible { outline: 2px solid var(--on); outline-offset: 3px; }
+
+/* The stage fills a phone, and becomes a phone-shaped column on a computer */
+#stage { position: relative; height: 100dvh; margin: auto; overflow: hidden; }
+@media (min-width: 600px) { #stage { width: calc(100dvh * 9 / 16); min-width: 340px; } }
+#view { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
+/* iPhones may pause a camera video that is display:none, so keep it tiny instead */
+#cam { position: absolute; width: 2px; height: 2px; opacity: .01; pointer-events: none; }
+
+/* Start: a title that tears, one line, one button */
+#start { position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: flex-end; padding: 0 20px calc(24px + env(safe-area-inset-bottom)); background: linear-gradient(transparent 40%, #000 78%); }
+h1 { position: relative; margin: 0; height: min(12vw, 58px); }
+h1 svg { position: absolute; left: 0; top: 0; height: 100%; fill: #fff; background: #000; overflow: visible; }
+h1 svg:first-child { background: none; }
+
+h1 svg:nth-child(2) { clip-path: inset(22% 0 60% 0); transform: translateX(14px); animation: tear 2.7s steps(1) infinite; }
+h1 svg:nth-child(3) { fill: var(--on); clip-path: inset(64% 0 18% 0); transform: translateX(-9px); animation: tear 3.9s steps(1) -1.3s infinite reverse; }
+@keyframes tear {
+  0% { clip-path: inset(22% 0 60% 0); transform: translateX(14px); }
+  12% { clip-path: inset(48% 0 40% 0); transform: translateX(-22px); }
+  18% { clip-path: inset(70% 0 12% 0); transform: translateX(8px); }
+  26% { clip-path: inset(34% 0 52% 0); transform: translateX(30px); }
+  32%, 80% { clip-path: inset(56% 0 30% 0); transform: translateX(-6px); }
+  88% { clip-path: inset(18% 0 70% 0); transform: translateX(-16px); }
+}
+#start p { margin: 16px 0 22px; }
+#start .small { margin: 14px 0 0; font-size: 13px; color: #a8a8a8; }
+#start #problem { color: #ff8f8f; }
+.big { width: 100%; min-height: 54px; background: #000; color: #fff; box-shadow: var(--line); font-size: 16px; }
+.big.plain { color: #a8a8a8; box-shadow: inset 0 0 0 1px #6b6b6b; }
+.big:active { background: var(--on); color: #000; transform: translateX(6px); }
+
+/* Camera: black tabs on the picture, nothing else */
+.top { position: absolute; inset: 0 0 auto; display: flex; justify-content: space-between; padding-top: env(safe-area-inset-top); }
+.top button { min-width: 58px; min-height: 46px; background: #000; color: #a8a8a8; }
+.top [aria-pressed=true], #time { color: var(--on); }
+.top [aria-pressed=true] { text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 6px; }
+#clock { position: absolute; top: env(safe-area-inset-top); left: 50%; transform: translateX(-50%); min-height: 46px; padding: 0 12px; display: grid; place-items: center; background: #000; color: #ff6b6b; font-variant-numeric: tabular-nums; }
+.bottom { position: absolute; inset: auto 0 0; padding-bottom: env(safe-area-inset-bottom); }
+#hint { margin: 0 0 14px; padding: 0 16px; text-align: center; }
+#hint span { background: #000; padding: 3px 7px; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+.row { display: grid; grid-template-columns: 76px 1fr 76px; gap: 8px; height: 84px; padding: 8px; background: #000; }
+.side { display: grid; place-items: center; box-shadow: var(--line); }
+.side svg { width: 24px; height: 24px; }
+#rec i { width: 18px; height: 18px; background: var(--rec); }
+#rec[aria-pressed=true] i { animation: blink 1s steps(1) infinite; }
+@keyframes blink { 50% { opacity: .25; } }
+/* While the melt runs, the green drains out of the button in blocks (--left goes 1 to 0) */
+#main { --left: 1; background: #000; box-shadow: var(--line); font-size: 20px; }
+#main.busy { background: linear-gradient(90deg, #008f2a calc(round(up, var(--left), .05) * 100%), var(--off) 0); }
+#main:active span { display: inline-block; transform: translateX(8px); }
+
+#clip { position: absolute; inset: 0; background: #000; display: flex; flex-direction: column; gap: 10px; padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom); }
+#clip video { flex: 1; min-height: 0; width: 100%; background: #000; object-fit: contain; }
+#clip .big { flex: none; }
+#clip a.big { display: grid; place-items: center; text-decoration: none; }
+@media (prefers-reduced-motion: reduce) { *, ::before, ::after { animation: none !important; } }
+</style>
+</head>
+<body>
+<main id="stage">
+  <canvas id="view" aria-label="Camera picture with the melting effect"></canvas>
+  <video id="cam" playsinline muted autoplay aria-hidden="true"></video>
+
+  <section id="start">
+    <h1 id="title" aria-label="fondu"></h1>
+    <p>melt one scene into the next, live.</p>
+    <button id="open" class="big">open camera</button>
+    <p id="problem" class="small" role="alert" hidden></p>
+    <p class="small">video stays on this device. nothing is uploaded.</p>
+  </section>
+
+  <section id="ui" hidden>
+    <div class="top">
+      <div role="group" aria-label="Transition type">
+        <button id="modeLive" aria-pressed="true">live</button>
+        <button id="modeCut" aria-pressed="false">cut</button>
+      </div>
+      <button id="time" aria-label="Melt length">6s</button>
+    </div>
+    <div id="clock" hidden>0:00</div>
+    <div class="bottom">
+      <p id="hint" aria-live="polite"><span></span></p>
+      <div class="row">
+        <button id="rec" class="side" aria-label="Record" aria-pressed="false"><i></i></button>
+        <button id="main"><span>melt</span></button>
+        <button id="flip" class="side" aria-label="Switch camera">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 0 0-14.5-4.6L3 9M3 4v5h5M4 13a8 8 0 0 0 14.5 4.6L21 15M21 20v-5h-5"/></svg>
+        </button>
+      </div>
+    </div>
+  </section>
+
+  <section id="clip" hidden aria-label="Your clip">
+    <video id="play" controls loop playsinline></video>
+    <button id="share" class="big">share / save</button>
+    <a id="download" class="big" hidden>download</a>
+    <button id="again" class="big plain">delete, film again</button>
+  </section>
+</main>
+
+<script>
+'use strict';
+{
+const $ = id => document.getElementById(id);
+const canvas = $('view'), cam = $('cam');
+
+/* =====================================================================
+   PART 1: THE ENGINE
+
+   Compressed video mostly stores MOVEMENT, not pictures: "this block of
+   pixels came from 12 pixels to the left, then change it slightly".
+   Datamoshing applies the movement of scene B to the picture of scene A.
+
+   For every camera frame, the graphics chip does these steps:
+     1. cur     copy the camera frame, cropped to 9:16
+     2. luma    make a small grey copy (faster to compare)
+     3. motion  for each block, find where it was in the previous frame
+     4. melt    move the OLD picture's pixels using those movements
+     5. show    draw the result on the page
+   ===================================================================== */
+const COLS = 36, ROWS = 64;            // number of blocks
+const LUMA_W = 180, LUMA_H = 320;      // size of the small grey copy
+
+const VERT = `#version 300 es
+void main() {                          // one big triangle covering the screen
+  vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+  gl_Position = vec4(p * 2. - 1., 0., 1.);
+}`;
+const HEAD = `#version 300 es
+precision highp float; precision highp int; precision highp sampler2D;
+out vec4 o; uniform vec2 size;
+`;
+
+const FRAG = {
+  cur: `uniform sampler2D src; uniform vec2 crop; uniform float mirror;
+void main() {
+  vec2 uv = gl_FragCoord.xy / size - .5;
+  uv.x *= mirror;                      // -1 for the selfie camera
+  o = vec4(texture(src, uv * crop + .5).rgb, 1.);
+}`,
+
+  luma: `uniform sampler2D src;
+void main() {
+  vec2 uv = gl_FragCoord.xy / size, d = .25 / size;
+  vec3 c = texture(src, uv + d).rgb + texture(src, uv - d).rgb
+         + texture(src, uv + vec2(d.x, -d.y)).rgb + texture(src, uv + vec2(-d.x, d.y)).rgb;
+  o = vec4(vec3(dot(c * .25, vec3(.299, .587, .114))), 1.);
+}`,
+
+  // Block matching: try many positions and keep the one that looks most alike.
+  motion: `uniform sampler2D now, before;
+const vec2 L = vec2(${LUMA_W}., ${LUMA_H}.);
+float here[36]; vec2 mid;
+float cost(vec2 v) {
+  float s = 0.; int i = 0;
+  for (int y = 0; y < 6; y++) for (int x = 0; x < 6; x++) {
+    vec2 p = mid + vec2(x, y) - 2.5 + v;
+    s += abs(here[i++] - texture(before, p / L).r);
+  }
+  return s + length(v) * .012;         // when unsure, prefer small movements
+}
+void main() {
+  mid = floor(gl_FragCoord.xy) * 5. + 2.5;
+  int i = 0;
+  for (int y = 0; y < 6; y++) for (int x = 0; x < 6; x++)
+    here[i++] = texture(now, (mid + vec2(x, y) - 2.5) / L).r;
+  vec2 best = vec2(0.); float low = cost(best) - .12;   // ignore camera noise
+  for (int y = -8; y <= 8; y++) for (int x = -8; x <= 8; x++) {
+    vec2 v = vec2(x, y) * 2.; float c = cost(v);
+    if (c < low) { low = c; best = v; }
+  }
+  if (best != vec2(0.)) {              // then search finely around the winner
+    vec2 around = best;
+    for (int y = -3; y <= 3; y++) for (int x = -3; x <= 3; x++) {
+      vec2 v = around + vec2(x, y) * .5; float c = cost(v);
+      if (c < low) { low = c; best = v; }
+    }
+  }
+  float mean = 0., spread = 0.;
+  for (int k = 0; k < 36; k++) mean += here[k] / 36.;
+  for (int k = 0; k < 36; k++) spread += abs(here[k] - mean) / 36.;
+  // red, green = movement; blue = how bad the match is; alpha = how much detail we had to go on
+  o = vec4((best * 2. + 128.) / 255., clamp(low / 36. * 4., 0., 1.), clamp(spread * 12., 0., 1.));
+}`,
+
+  // Plain areas (sky, walls) give no clue about movement, so they follow their neighbours.
+  share: `uniform sampler2D raw;
+void main() {
+  ivec2 b = ivec2(gl_FragCoord.xy), last = ivec2(size) - 1;
+  vec4 me = texelFetch(raw, b, 0); vec3 sum = vec3(0.);
+  for (int y = -4; y <= 4; y++) for (int x = -4; x <= 4; x++) {
+    vec4 n = texelFetch(raw, clamp(b + ivec2(x, y) * 3, ivec2(0), last), 0);
+    float w = n.a * n.a * exp(-float(x * x + y * y) * .12) + 1e-5;
+    sum += vec3((n.xy * 255. - 128.) * w, w);
+  }
+  vec2 v = mix(sum.xy / sum.z, me.xy * 255. - 128., smoothstep(.08, .3, me.a));
+  o = vec4((round(v) + 128.) / 255., me.b, 1.);
+}`,
+
+  melt: `uniform sampler2D old, now, before, moves;
+uniform float progress, detail;        // progress: 0 = just started, 1 = finished
+float hash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+float patches(vec2 p) {                // smooth noise, so scene B returns in patches
+  vec2 i = floor(p), f = fract(p); f = f * f * (3. - 2. * f);
+  return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x),
+             mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
+}
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy), last = ivec2(size) - 1;
+  ivec2 block = p * ${COLS} / int(size.x);
+  vec4 m = texelFetch(moves, block, 0);
+  vec2 v = round(m.xy * 255. - 128.) * size.x / 360.;
+  ivec2 from = clamp(p + ivec2(round(v)), ivec2(0), last);
+
+  vec3 fresh = texelFetch(now, p, 0).rgb;
+  vec3 moved = texelFetch(old, from, 0).rgb;              // the melt itself
+  vec3 change = fresh - texelFetch(before, from, 0).rgb;  // what movement can't explain
+  change *= smoothstep(.03, .12, max(max(abs(change.r), abs(change.g)), abs(change.b)));
+  vec3 c = moved + change * detail;
+
+  float err = m.b / 4.;
+  if (err > mix(.35, .05, progress)) c = fresh;           // block matched nothing: use the new scene
+  // Near the end the new scene soaks in, patch by patch
+  float order = patches(vec2(block) / 7.) * .8 + hash(vec2(block)) * .12;
+  float soak = smoothstep(order, order + .2, (progress - .45) * 2.1);
+  c = mix(c, fresh, soak * .16);
+  o = vec4(clamp(c, 0., 1.), 1.);
+}`,
+
+  show: `uniform sampler2D src, over; uniform float ghost;
+void main() {
+  vec2 uv = gl_FragCoord.xy / size; uv.y = 1. - uv.y;
+  o = vec4(mix(texture(src, uv).rgb, texture(over, uv).rgb, ghost), 1.);
+}`,
+};
+
+class Engine {
+  constructor(canvas) {
+    const gl = this.gl = canvas.getContext('webgl2', { alpha: false, antialias: false, preserveDrawingBuffer: true });
+    if (!gl) throw new Error('webgl');
+    gl.bindVertexArray(gl.createVertexArray());
+    this.fbo = gl.createFramebuffer();
+    this.prog = {};
+    for (const name in FRAG) this.prog[name] = this.compile(FRAG[name]);
+    this.camTex = this.texture();
+    this.resize(720);
+  }
+  compile(frag) {
+    const gl = this.gl, p = gl.createProgram();
+    for (const [type, code] of [[gl.VERTEX_SHADER, VERT], [gl.FRAGMENT_SHADER, HEAD + frag]]) {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, code); gl.compileShader(s); gl.attachShader(p, s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    }
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+    return { p, at: {} };
+  }
+  texture(w, h) {
+    const gl = this.gl, t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    for (const k of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, k, gl.LINEAR);
+    for (const k of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, k, gl.CLAMP_TO_EDGE);
+    if (w) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    return Object.assign(t, { w, h });
+  }
+  resize(w) {
+    const h = w * 16 / 9;
+    for (const t of this.all || []) this.gl.deleteTexture(t);
+    canvas.width = w; canvas.height = h;
+    this.now = this.texture(w, h); this.before = this.texture(w, h);     // camera, this frame and last
+    this.out = this.texture(w, h); this.spare = this.texture(w, h);      // the melted picture
+    this.lumaNow = this.texture(LUMA_W, LUMA_H); this.lumaBefore = this.texture(LUMA_W, LUMA_H);
+    this.moves = this.texture(COLS, ROWS); this.raw = this.texture(COLS, ROWS);
+    this.all = [this.now, this.before, this.out, this.spare, this.lumaNow, this.lumaBefore, this.moves, this.raw];
+    this.fresh = true;                 // true = there is no previous frame to compare with
+  }
+  // Run one shader. Textures and numbers are passed by name.
+  run(name, target, inputs) {
+    const gl = this.gl, { p, at } = this.prog[name];
+    const w = target ? target.w : canvas.width, h = target ? target.h : canvas.height;
+    gl.useProgram(p);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target ? this.fbo : null);
+    if (target) gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target, 0);
+    gl.viewport(0, 0, w, h);
+    let unit = 0;
+    for (const [k, v] of Object.entries({ size: [w, h], ...inputs })) {
+      const loc = at[k] ??= gl.getUniformLocation(p, k);
+      if (typeof v === 'number') gl.uniform1f(loc, v);
+      else if (Array.isArray(v)) gl.uniform2f(loc, v[0], v[1]);
+      else { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, v); gl.uniform1i(loc, unit++); }
+    }
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+  // Process one frame. phase: 'clean', 'aim' or 'melt'
+  frame(source, sw, sh, { mirror = false, phase = 'clean', progress = 0 }) {
+    const gl = this.gl;
+    [this.now, this.before] = [this.before, this.now];
+    [this.lumaNow, this.lumaBefore] = [this.lumaBefore, this.lumaNow];
+
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.camTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+    const shape = (sw / sh) / (9 / 16);
+    const crop = shape > 1 ? [1 / shape, 1] : [1, shape];
+    this.run('cur', this.now, { src: this.camTex, crop, mirror: mirror ? -1 : 1 });
+    this.run('luma', this.lumaNow, { src: this.now });
+
+    if (phase === 'clean') {
+      this.run('cur', this.out, { src: this.now, crop: [1, 1], mirror: 1 });
+    } else if (phase === 'melt' && !this.fresh) {
+      this.run('motion', this.raw, { now: this.lumaNow, before: this.lumaBefore });
+      this.run('share', this.moves, { raw: this.raw });
+      this.run('melt', this.spare, { old: this.out, now: this.now, before: this.before, moves: this.moves, progress, detail: .55 });
+      [this.out, this.spare] = [this.spare, this.out];
+    }
+    this.fresh = false;
+    // While aiming, show the live camera with the held scene as a ghost on top
+    this.run('show', null, phase === 'aim' ? { src: this.now, over: this.out, ghost: .4 } : { src: this.out, over: this.out, ghost: 0 });
+  }
+}
+
+/* =====================================================================
+   PART 2: APP STATE
+   clean -> melt -> clean          (Live)
+   clean -> aim -> melt -> clean   (Cut)
+   ===================================================================== */
+const TIMES = [3, 6, 12, Infinity];
+const app = { screen: 'start', phase: 'clean', mode: 'live', time: 6, progress: 0, facing: 'environment', stream: null, rec: null };
+let engine;
+
+const HINTS = {   // short on purpose: the picture is the interface
+  live: { clean: 'tap melt, then move to something else', melt: 'keep moving' },
+  cut: { clean: 'frame scene 1, tap grab', aim: 'aim at scene 2, tap melt', melt: 'keep moving' },
+};
+const hint = text => { $('hint').firstElementChild.textContent = text; };
+function refresh() {
+  const { mode, phase } = app;
+  const label = phase === 'melt' ? 'clean' : mode === 'cut' && phase === 'clean' ? 'grab' : 'melt';
+  $('main').firstElementChild.textContent = label;
+  $('main').classList.toggle('busy', phase === 'melt');
+  $('main').style.setProperty('--left', 1);
+  hint(phase === 'aim' && app.rec ? 'recording paused. aim at scene 2, tap melt' : HINTS[mode][phase]);
+  $('modeLive').setAttribute('aria-pressed', mode === 'live');
+  $('modeCut').setAttribute('aria-pressed', mode === 'cut');
+  $('time').textContent = app.time === Infinity ? '∞' : `${app.time}s`;
+}
+function setPhase(phase) {
+  app.phase = phase; app.progress = 0;
+  // Skipping the aiming part is what makes a clean cut in the recorded clip
+  if (app.rec?.state === 'recording' && phase === 'aim') { app.rec.pause(); pauseClock(); }
+  if (app.rec?.state === 'paused' && phase !== 'aim') { app.rec.resume(); resumeClock(); }
+  refresh();
+}
+$('main').onclick = () => {
+  if (app.phase === 'melt') setPhase('clean');
+  else if (app.mode === 'cut' && app.phase === 'clean') setPhase('aim');
+  else setPhase('melt');
+};
+$('modeLive').onclick = () => { app.mode = 'live'; setPhase('clean'); };
+$('modeCut').onclick = () => { app.mode = 'cut'; setPhase('clean'); };
+$('time').onclick = () => { app.time = TIMES[(TIMES.indexOf(app.time) + 1) % TIMES.length]; refresh(); };
+
+/* =====================================================================
+   PART 3: CAMERA
+   ===================================================================== */
+async function openCamera() {
+  if (!navigator.mediaDevices?.getUserMedia) throw new Error('unsupported');
+  app.stream?.getTracks().forEach(t => t.stop());   // iPhones allow one camera at a time
+  app.stream = await navigator.mediaDevices.getUserMedia({
+    audio: false,
+    video: { facingMode: { ideal: app.facing }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
+  });
+  cam.srcObject = app.stream;
+  await cam.play();
+  engine.fresh = true;                              // don't compare two different cameras
+}
+function explain(e) {
+  const text = {
+    NotAllowedError: 'Camera access is off. On iPhone, open the Settings app, find your browser, turn on Camera, then try again.',
+    NotFoundError: 'No camera was found on this device.',
+    NotReadableError: 'Another app is using the camera. Close it, then try again.',
+    unsupported: 'This page can’t use the camera here. Open it as an https:// link in Chrome or Safari, not inside another app.',
+  };
+  return text[e.name] || text[e.message] || 'The camera did not start. Reload the page and try again.';
+}
+function fail(e) {
+  console.error(e);
+  app.screen = 'start';
+  $('ui').hidden = true; $('start').hidden = false;
+  $('problem').textContent = explain(e); $('problem').hidden = false;
+}
+$('open').onclick = async () => {
+  $('open').disabled = true; $('open').textContent = 'opening…'; $('problem').hidden = true;
+  try {
+    await openCamera();
+    app.screen = 'camera';
+    $('start').hidden = true; $('ui').hidden = false;
+    setPhase('clean');
+  } catch (e) { fail(e); }
+  $('open').disabled = false; $('open').textContent = 'open camera';
+};
+$('flip').onclick = async () => {
+  $('flip').disabled = true;
+  app.facing = app.facing === 'user' ? 'environment' : 'user';
+  try { await openCamera(); } catch (e) { stopRecording(); fail(e); }
+  $('flip').disabled = false;
+};
+// iPhones stop the camera when you leave the page, so restart it on return
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { stopRecording(); return; }
+  if (app.screen === 'camera' && app.stream?.getVideoTracks()[0]?.readyState !== 'live') openCamera().catch(fail);
+  else if (app.screen === 'camera') cam.play().catch(() => {});
+});
+
+/* =====================================================================
+   PART 4: RECORDING
+   ===================================================================== */
+const canRecord = !!(window.MediaRecorder && canvas.captureStream);
+$('rec').style.visibility = canRecord ? '' : 'hidden';
+let clockStart = 0, clockSum = 0, clockTimer, clip, clipUrl;
+const seconds = () => Math.floor((clockSum + (clockStart ? performance.now() - clockStart : 0)) / 1000);
+const pauseClock = () => { if (clockStart) clockSum += performance.now() - clockStart; clockStart = 0; };
+const resumeClock = () => { clockStart = performance.now(); };
+
+function startRecording() {
+  const type = ['video/mp4;codecs=avc1.42E01F', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm'].find(t => MediaRecorder.isTypeSupported(t));
+  const chunks = [], rec = new MediaRecorder(canvas.captureStream(30), { mimeType: type, videoBitsPerSecond: 12e6 });
+  rec.ondataavailable = e => e.data.size && chunks.push(e.data);
+  rec.onstop = () => {
+    rec.stream.getTracks().forEach(t => t.stop());
+    if (chunks.length) showClip(new Blob(chunks, { type: (rec.mimeType || type || 'video/mp4').split(';')[0] }));
+  };
+  rec.start(500);
+  app.rec = rec;
+  clockSum = 0; resumeClock();
+  $('clock').textContent = '0:00'; $('clock').hidden = false;
+  clockTimer = setInterval(() => { const s = seconds(); $('clock').textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; }, 250);
+  $('rec').setAttribute('aria-pressed', true); $('rec').setAttribute('aria-label', 'Stop recording');
+  if (app.phase === 'aim') { rec.pause(); pauseClock(); }
+  refresh();
+}
+function stopRecording() {
+  if (!app.rec) return;
+  const rec = app.rec; app.rec = null;
+  if (rec.state !== 'inactive') rec.stop();
+  clearInterval(clockTimer); clockStart = 0;
+  $('clock').hidden = true;
+  $('rec').setAttribute('aria-pressed', false); $('rec').setAttribute('aria-label', 'Record');
+}
+$('rec').onclick = () => {
+  if (app.rec) return stopRecording();
+  try { startRecording(); } catch (e) {
+    console.error(e); app.rec = null;
+    hint('recording doesn’t work here. use your phone’s screen recording');
+  }
+};
+function showClip(blob) {
+  const ext = blob.type.includes('mp4') ? 'mp4' : 'webm';
+  clip = new File([blob], `fondu.${ext}`, { type: blob.type });
+  clipUrl = URL.createObjectURL(blob);
+  $('play').src = clipUrl; $('play').play().catch(() => {});
+  const canShare = !!navigator.canShare?.({ files: [clip] });
+  $('share').hidden = !canShare; $('download').hidden = canShare;
+  $('download').href = clipUrl; $('download').download = clip.name;
+  $('ui').hidden = true; $('clip').hidden = false;
+  app.screen = 'clip';
+}
+$('share').onclick = () => navigator.share({ files: [clip] }).catch(e => {
+  if (e.name !== 'AbortError') { $('share').hidden = true; $('download').hidden = false; }   // AbortError = you closed the menu
+});
+$('again').onclick = () => {
+  $('play').pause(); $('play').removeAttribute('src'); $('play').load();
+  URL.revokeObjectURL(clipUrl); clip = null;
+  $('clip').hidden = true; $('ui').hidden = false;
+  app.screen = 'camera'; engine.fresh = true;
+  setPhase('clean');
+  if (app.stream?.getVideoTracks()[0]?.readyState !== 'live') openCamera().catch(fail);
+};
+
+/* =====================================================================
+   PART 5: START SCREEN
+   Drawn scenes run through the same engine, so the background really melts.
+   ===================================================================== */
+const demo = document.createElement('canvas'); demo.width = 360; demo.height = 640;
+const pen = demo.getContext('2d');
+const GLYPHS = 'ｱｲｳｴｵｶｷｸｹｺｻｼｽｾｿﾀﾁﾂﾃﾄﾅﾆﾇﾈﾊﾋﾌﾍﾎ0123456789';
+const glyph = n => GLYPHS[Math.abs(Math.floor(n)) % GLYPHS.length];
+const black = () => { pen.fillStyle = '#000'; pen.fillRect(0, 0, 360, 640); };
+const SCENES = [
+  t => {                                            // falling code
+    black(); pen.font = '700 20px ui-monospace, Menlo, Consolas, monospace'; pen.textAlign = 'center';
+    for (let c = 0; c < 18; c++) {
+      const speed = 90 + c * 47 % 130, head = (t * speed + c * 211) % 1000;
+      for (let k = 0; k < 17; k++) {
+        const y = head - k * 21; if (y < -20 || y > 660) continue;
+        pen.fillStyle = k ? `rgb(0 ${255 - k * 13} ${65 - k * 3})` : '#d8ffe0';
+        pen.fillText(glyph(c * 7 + k * 13 + Math.floor(t * 3 + k) % 5), c * 20 + 10, y);
+      }
+    }
+  },
+  t => {                                            // a tunnel of square frames
+    black();
+    for (let i = 14; i >= 0; i--) {
+      const z = (i - t * 2.2 % 1 + 1) / 15, s = 1100 * (1 - z) ** 2.4 + 6;
+      pen.save(); pen.translate(180 + Math.sin(t * 1.3 + z * 4) * 60, 260 + Math.cos(t + z * 3) * 50); pen.rotate(t * .25 + z * 1.6);
+      pen.strokeStyle = `rgb(${i % 4 ? 0 : 200} ${255 - z * 190} ${i % 4 ? 65 : 210})`; pen.lineWidth = 3 + 26 * (1 - z) ** 2;
+      pen.strokeRect(-s / 2, -s / 2, s, s); pen.restore();
+    }
+  },
+  t => {                                            // huge symbols sliding past
+    black(); pen.font = '700 230px ui-monospace, Menlo, Consolas, monospace'; pen.textAlign = 'center';
+    for (let i = 0; i < 9; i++) {
+      pen.fillStyle = ['#00ff41', '#008f2a', '#e8ffee'][i % 3];
+      pen.fillText(glyph(i * 11 + 3), (i % 3) * 150 + 30 + Math.sin(t * 1.2 + i) * 46, (i * 173 + t * 95) % 900 - 40);
+    }
+  },
+];
+const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+let demoScene = -1, demoDone = false;
+function demoFrame(ms) {
+  if (still && demoDone) return;
+  const t = ms / 1000, n = Math.floor(t / 5) % SCENES.length;
+  if (n !== demoScene) { engine.fresh = true; app.phase = demoScene < 0 ? 'clean' : 'melt'; app.progress = 0; demoScene = n; }
+  SCENES[n](t);
+  engine.frame(demo, 360, 640, app);
+  demoDone = true;
+}
+
+// The title is drawn from small squares. Three copies: two are cut into strips that jump around.
+const LETTERS = ['11111 10000 11110 10000 10000', '11111 10001 10001 10001 11111', '10001 11001 10101 10011 10001', '11110 10001 10001 10001 11110', '10001 10001 10001 10001 11111'];
+const squares = LETTERS.flatMap((l, n) => l.split(' ').flatMap((row, y) => [...row].map((on, x) => on === '1' ? `<rect x="${n * 6 + x}" y="${y}" width="1.02" height="1.02"/>` : ''))).join('');
+$('title').innerHTML = `<svg viewBox="0 0 29 5" aria-hidden="true">${squares}</svg>`.repeat(3);
+
+/* =====================================================================
+   PART 6: THE LOOP, about 30 times a second
+   ===================================================================== */
+let last = 0, slow = 0, small = false;
+function loop(ms) {
+  requestAnimationFrame(loop);
+  const dt = ms - last;
+  if (dt < 30 || document.hidden || app.screen === 'clip') return;
+  last = ms;
+  if (app.phase === 'melt') {
+    const limit = app.screen === 'start' ? 4 : app.time;
+    app.progress += Math.min(dt, 100) / 1000 / limit;     // endless: divides by Infinity, so stays 0
+    if (app.screen === 'camera') $('main').style.setProperty('--left', Math.max(0, 1 - app.progress));
+    if (app.progress >= 1) app.screen === 'camera' ? setPhase('clean') : (app.phase = 'clean');
+  }
+  if (app.screen === 'start') return demoFrame(ms);
+  if (cam.readyState < 2 || !cam.videoWidth) return;
+  engine.frame(cam, cam.videoWidth, cam.videoHeight, { phase: app.phase, progress: app.progress, mirror: app.facing === 'user' });
+
+  // On a slow phone, halve the picture size (never in the middle of a clip or a melt)
+  slow = dt > 55 ? slow + 1 : Math.max(0, slow - 1);
+  if (slow > 45 && !small && !app.rec && app.phase === 'clean') { small = true; engine.resize(360); }
+}
+canvas.addEventListener('webglcontextlost', () => location.reload());
+try { engine = new Engine(canvas); requestAnimationFrame(loop); }
+catch (e) {
+  console.error(e);
+  $('open').hidden = true; $('problem').hidden = false;
+  $('problem').textContent = 'This browser can’t run the effect. Update your phone or try Safari.';
+}
+}
+</script>
+</body>
+</html>
