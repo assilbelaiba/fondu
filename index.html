@@ -133,13 +133,15 @@ const canvas = $('view'), cam = $('cam');
 
    For every camera frame, the graphics chip does these steps:
      1. cur     copy the camera frame, cropped to 9:16
-     2. luma    make a small grey copy (faster to compare)
-     3. motion  for each block, find where it was in the previous frame
-     4. melt    nothing moved? stay frozen. Something moved? push the frozen
-                picture along with it, and let the new scene break through
-     5. show    draw the result on the page
+     2. luma    make small grey copies (faster to compare)
+     3. motion  for each big block, find where it was in the previous frame
+     4. fine    do it again for small blocks, precise to a fraction of a pixel
+     5. melt    push the frozen picture along with that movement. The old scene
+                keeps its COLOUR, the new scene adds its LIGHT and SHAPE
+     6. show    draw the result on the page
    ===================================================================== */
-const COLS = 36, ROWS = 64;            // number of blocks
+const COLS = 36, ROWS = 64;            // big blocks
+const FINE_COLS = 90, FINE_ROWS = 160; // small blocks
 const LUMA_W = 180, LUMA_H = 320;      // size of the small grey copy
 
 const VERT = `#version 300 es
@@ -223,28 +225,95 @@ void main() {
   o = vec4((round(v) + 128.) / 255., me.b, 1.);
 }`,
 
-  melt: `uniform sampler2D old, now, before, moves;
+  // Small blocks start from the big blocks' answers, then search in half-pixel steps and less.
+  fine: `uniform sampler2D now, before, coarse;
+const vec2 H = vec2(${LUMA_W * 2}., ${LUMA_H * 2}.);
+float here[36]; vec2 mid;
+float cost(vec2 v) {
+  float s = 0.; int i = 0;
+  for (int y = 0; y < 6; y++) for (int x = 0; x < 6; x++) {
+    vec2 p = mid + (vec2(x, y) - 2.5) * 1.5 + v;
+    s += abs(here[i++] - texture(before, p / H).r);
+  }
+  return s;
+}
+void main() {
+  mid = (floor(gl_FragCoord.xy) + .5) * 4.;
+  int i = 0; float mean = 0., spread = 0.;
+  for (int y = 0; y < 6; y++) for (int x = 0; x < 6; x++) {
+    here[i] = texture(now, (mid + (vec2(x, y) - 2.5) * 1.5) / H).r; mean += here[i++] / 36.;
+  }
+  for (int k = 0; k < 36; k++) spread += abs(here[k] - mean) / 36.;
+
+  ivec2 big = ivec2(gl_FragCoord.xy) * ${COLS} / ${FINE_COLS}, last = ivec2(${COLS - 1}, ${ROWS - 1});
+  vec2 base = round(texelFetch(coarse, big, 0).xy * 255. - 128.);
+  float still = cost(vec2(0.)), low = still + length(base) * .01;
+  vec2 best = vec2(0.);
+  for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+    vec2 v = round(texelFetch(coarse, clamp(big + ivec2(x, y), ivec2(0), last), 0).xy * 255. - 128.);
+    float c = cost(v) + length(v - base) * .01;
+    if (c < low) { low = c; best = v; }
+  }
+  vec2 around = best;
+  for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) {
+    vec2 v = around + vec2(x, y) * .5; float c = cost(v) + length(v - base) * .01;
+    if (c < low) { low = c; best = v; }
+  }
+  low = cost(best);
+  float l = cost(best - vec2(.5, 0)), r = cost(best + vec2(.5, 0)), u = cost(best - vec2(0, .5)), d = cost(best + vec2(0, .5));
+  vec2 sharp = best + clamp(.25 * vec2(l - r, u - d) / max(vec2(l + r, u + d) - 2. * low, 1e-4), -.25, .25);
+  if (spread < .012) sharp = base;                         // plain area: trust the big block
+  else if (still - low < .1 + .05 * still) sharp = vec2(0.);  // no real improvement: it did not move
+
+  // Pack x and y (in 1/16 pixel) into three colour channels, 12 bits each
+  ivec2 n = clamp(ivec2(round(sharp * 2. * 16.)) + 2048, 0, 4095);
+  o = vec4(n.x >> 4, ((n.x & 15) << 4) | (n.y >> 8), n.y & 255, clamp(low / 36. * 4., 0., 1.) * 255.) / 255.;
+}`,
+
+  melt: `uniform sampler2D old, now, before, moves; uniform vec2 dither;
+const ivec2 GRID = ivec2(${FINE_COLS}, ${FINE_ROWS});
+vec3 move(ivec2 b) {                   // unpack one small block: x, y, how bad the match was
+  ivec4 t = ivec4(round(texelFetch(moves, clamp(b, ivec2(0), GRID - 1), 0) * 255.));
+  return vec3(vec2((t.x << 4) | (t.y >> 4), ((t.y & 15) << 8) | t.z) - 2048., float(t.w)) / vec3(16., 16., 1020.);
+}
+const vec3 GREY = vec3(.299, .587, .114);
 void main() {
   ivec2 p = ivec2(gl_FragCoord.xy), last = ivec2(size) - 1;
-  vec4 m = texelFetch(moves, p * ${COLS} / int(size.x), 0);
-  ivec2 v = ivec2(round(round(m.xy * 255. - 128.) * size.x / 360.));
-  ivec2 from = p + v, safe = clamp(from, ivec2(0), last);
+  // Blend the movement of the four nearest blocks, unless they belong to different objects
+  vec2 g = gl_FragCoord.xy / size * vec2(GRID), q = g - .5, f = fract(q); ivec2 i = ivec2(floor(q));
+  vec3 near = move(ivec2(g));
+  vec2 a = move(i).xy, b = move(i + ivec2(1, 0)).xy, c2 = move(i + ivec2(0, 1)).xy, d = move(i + 1).xy;
+  float gap = max(max(distance(a, near.xy), distance(b, near.xy)), max(distance(c2, near.xy), distance(d, near.xy)));
+  vec2 v = gap > 3. ? near.xy : mix(mix(a, b, f.x), mix(c2, d, f.x), f.y);
+  // Whole pixels only, so nothing blurs. The changing dither makes 0.3 px mean "1 px, 3 times in 10".
+  ivec2 from = p + ivec2(floor(v * size.x / 720. + dither)), safe = clamp(from, ivec2(0), last);
 
-  vec3 fresh = texelFetch(now, p, 0).rgb;
-  vec3 moved = texelFetch(old, safe, 0).rgb;               // the frozen picture, pushed along (its edges stretch)
-  vec3 change = fresh - texelFetch(before, safe, 0).rgb;   // what movement can't explain
-  float size1 = max(max(abs(change.r), abs(change.g)), abs(change.b));
-  vec3 c = moved + change * smoothstep(.05, .14, size1);   // tiny changes are camera noise: ignore
-  c = mix(c, fresh, smoothstep(.12, .45, size1) * .6);     // big changes: the new scene breaks through
+  vec3 fresh = texelFetch(now, p, 0).rgb, was = texelFetch(before, safe, 0).rgb, moved = texelFetch(old, safe, 0).rgb;
+  // Split every colour into light (y) and tint
+  float yFresh = dot(fresh, GREY), yWas = dot(was, GREY), y = dot(moved, GREY);
+  vec3 tFresh = fresh - yFresh, tWas = was - yWas, tint = moved - y;
 
-  if (m.b / 4. > .06) c = fresh;                           // this block matched nothing in the last frame
+  float dy = yFresh - yWas; vec3 dt = tFresh - tWas;       // what movement can't explain
+  // Keep the secret: thin outlines of the new scene stay hidden until its block really moves
+  float going = smoothstep(1., 5., length(near.xy)), shown = smoothstep(mix(.09, .045, going), mix(.16, .1, going), near.z);
+  float open = max(going, shown);
+  y += dy * smoothstep(mix(.16, .05, open), mix(.4, .12, open), abs(dy));
+  tint += dt * smoothstep(.08, .2, max(max(abs(dt.r), abs(dt.g)), abs(dt.b))) * .3;   // tint: only a little
+  y = mix(y, yFresh, shown * .9);                          // shown: a part that was hidden until now
+  tint = mix(tint, tFresh, shown * .12);
+
+  vec3 c = from == safe ? y + tint : fresh;                // past the edge there is only the new scene
   o = vec4(clamp(c, 0., 1.), 1.);
 }`,
 
-  show: `uniform sampler2D src, over; uniform float ghost;
+  // While frozen, a small live viewfinder in the corner lets you aim. The big picture is untouched.
+  show: `uniform sampler2D src, live; uniform float aim;
 void main() {
   vec2 uv = gl_FragCoord.xy / size; uv.y = 1. - uv.y;
-  o = vec4(mix(texture(src, uv).rgb, texture(over, uv).rgb, ghost), 1.);
+  o = vec4(texture(src, uv).rgb, 1.);
+  vec2 q = (uv - vec2(.12, .1)) / .27, edge = 4. / (size * .27);
+  if (aim > .5 && all(greaterThan(q, -edge)) && all(lessThan(q, 1. + edge)))
+    o.rgb = all(greaterThan(q, vec2(0.))) && all(lessThan(q, vec2(1.))) ? texture(live, q).rgb : vec3(1.);
 }`,
 };
 
@@ -285,8 +354,10 @@ class Engine {
     this.now = this.texture(w, h); this.before = this.texture(w, h);     // camera, this frame and last
     this.out = this.texture(w, h); this.spare = this.texture(w, h);      // the melted picture
     this.lumaNow = this.texture(LUMA_W, LUMA_H); this.lumaBefore = this.texture(LUMA_W, LUMA_H);
+    this.bigNow = this.texture(LUMA_W * 2, LUMA_H * 2); this.bigBefore = this.texture(LUMA_W * 2, LUMA_H * 2);
+    this.fine = this.texture(FINE_COLS, FINE_ROWS);
     this.moves = this.texture(COLS, ROWS); this.raw = this.texture(COLS, ROWS);
-    this.all = [this.now, this.before, this.out, this.spare, this.lumaNow, this.lumaBefore, this.moves, this.raw];
+    this.all = [this.now, this.before, this.out, this.spare, this.lumaNow, this.lumaBefore, this.moves, this.raw, this.bigNow, this.bigBefore, this.fine];
     this.fresh = true;                 // true = there is no previous frame to compare with
   }
   // Run one shader. Textures and numbers are passed by name.
@@ -311,6 +382,7 @@ class Engine {
     const gl = this.gl;
     [this.now, this.before] = [this.before, this.now];
     [this.lumaNow, this.lumaBefore] = [this.lumaBefore, this.lumaNow];
+    [this.bigNow, this.bigBefore] = [this.bigBefore, this.bigNow];
 
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.camTex);
@@ -318,19 +390,22 @@ class Engine {
     const shape = (sw / sh) / (9 / 16);
     const crop = shape > 1 ? [1 / shape, 1] : [1, shape];
     this.run('cur', this.now, { src: this.camTex, crop, mirror: mirror ? -1 : 1 });
-    this.run('luma', this.lumaNow, { src: this.now });
+    this.run('luma', this.bigNow, { src: this.now });
+    this.run('luma', this.lumaNow, { src: this.bigNow });
 
     if (phase === 'clean') {
       this.run('cur', this.out, { src: this.now, crop: [1, 1], mirror: 1 });
     } else if (phase === 'melt' && !this.fresh) {
       this.run('motion', this.raw, { now: this.lumaNow, before: this.lumaBefore });
       this.run('share', this.moves, { raw: this.raw });
-      this.run('melt', this.spare, { old: this.out, now: this.now, before: this.before, moves: this.moves });
+      this.run('fine', this.fine, { now: this.bigNow, before: this.bigBefore, coarse: this.moves });
+      this.count = (this.count || 0) + 1;
+      const dither = [this.count * .754877666 % 1, this.count * .569840291 % 1];
+      this.run('melt', this.spare, { old: this.out, now: this.now, before: this.before, moves: this.fine, dither });
       [this.out, this.spare] = [this.spare, this.out];
     }
     this.fresh = false;
-    // While frozen, show the live camera faintly through the frozen picture so you can aim
-    this.run('show', null, phase === 'frozen' ? { src: this.now, over: this.out, ghost: .65 } : { src: this.out, over: this.out, ghost: 0 });
+    this.run('show', null, { src: this.out, live: this.now, aim: phase === 'frozen' ? 1 : 0 });
   }
 }
 
@@ -345,8 +420,8 @@ let engine;
 
 const HINTS = {   // short on purpose: the picture is the interface
   clean: 'hold to freeze',
-  frozen: 'aim at the next thing, let go',
-  melt: 'movement unpacks it',
+  frozen: 'aim with the small view, let go',
+  melt: 'move slowly to reveal',
 };
 const hint = text => { $('hint').firstElementChild.textContent = text; };
 function setPhase(phase) {
