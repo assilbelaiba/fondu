@@ -345,29 +345,33 @@ void main() {
   o = pack(sway, restart > .5 ? 0. : max(open, unpack(texelFetch(past, ivec2(0), 0)).z));
 }`,
 
-  // One pixel: how far the phone itself has travelled since the cut, and whether the whole view is moving.
+  // One pixel: how far the phone itself has travelled since the cut, and how much of the view
+  // moves by itself (a hand: a part of it. Walking or zooming: nearly everything).
   camera: PACK + `uniform sampler2D past, moves, settled; uniform float restart;
 void main() {
-  float moving = 0.;
-  for (int y = 0; y < ${ROWS / 2}; y++) for (int x = 0; x < ${COLS / 2}; x++)
-    if (unpack(texelFetch(moves, ivec2(x, y) * ${2 * FINE_COLS} / ${COLS} + 2, 0)).xy != vec2(0.)) moving += ${(4 / (COLS * ROWS)).toFixed(8)};
+  float moving = 0.; vec2 sway = unpack(texelFetch(settled, ivec2(0), 0)).xy;
+  for (int y = 0; y < ${ROWS / 2}; y++) for (int x = 0; x < ${COLS / 2}; x++) {
+    vec2 v = unpack(texelFetch(moves, ivec2(x, y) * ${2 * FINE_COLS} / ${COLS} + 2, 0)).xy;
+    if (v != vec2(0.) && length(v - sway) > 1.5) moving += ${(4 / (COLS * ROWS)).toFixed(8)};
+  }
   vec3 was = restart > .5 ? vec3(0.) : unpack(texelFetch(past, ivec2(0), 0));
-  o = pack(was.xy + unpack(texelFetch(settled, ivec2(0), 0)).xy, mix(was.z, moving, .2));
+  o = pack(was.xy + sway, mix(was.z, moving, .2));
 }`,
 
   // For each big block: how far it moved compared to the rest of the view (that finds hands and
-  // objects), and the total distance it travelled (that decides when it returns to normal).
-  trail: PACK + `uniform sampler2D past, moves, settled; uniform float restart, tick;
+  // objects), and its heat: 1 while something moves fast there (a hand does, a
+  // slowly turning phone does not), then 0 again after 5 frames.
+  trail: PACK + `uniform sampler2D past, moves, settled; uniform float restart;
 void main() {
   ivec2 b = ivec2(gl_FragCoord.xy);
   vec3 was = restart > .5 ? vec3(0.) : unpack(texelFetch(past, b, 0));
   vec2 sway = unpack(texelFetch(settled, ivec2(0), 0)).xy, v = unpack(texelFetch(moves, b * ${FINE_COLS} / ${COLS} + 1, 0)).xy;
   if (v == vec2(0.) || length(v - sway) < 1.5) v = sway;   // nothing measured, or just a measuring error
   if (restart > .5) v = sway = vec2(0.);
-  o = pack(was.xy + v - sway, floor((was.z + length(v) / 800.) * 255. + tick) / 255.);
+  o = pack(was.xy + v - sway, length(v - sway) > 6. ? 1. : max(0., was.z - .2));
 }`,
 
-  melt: PACK + `uniform sampler2D old, now, before, moves, settled, rest, trail, camera; uniform vec2 dither; uniform float late;
+  melt: PACK + `uniform sampler2D old, now, before, moves, settled, rest, trail, camera; uniform vec2 dither;
 const ivec2 GRID = ivec2(${FINE_COLS}, ${FINE_ROWS});
 vec3 move(ivec2 b) { return unpack(texelFetch(moves, clamp(b, ivec2(0), GRID - 1), 0)); }
 const vec3 GREY = vec3(.299, .587, .114);
@@ -390,15 +394,18 @@ void main() {
   float apart = distance(near.xy, hand.xy);
   for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++)   // a few odd blocks are not a hand
     apart = min(apart, distance(move(ivec2(g) + ivec2(x, y) * 2).xy, hand.xy));
-  vec3 gone = unpack(texelFetch(trail, p * ${COLS} / int(size.x), 0));
-  float quiet = 1. - smoothstep(.3, .55, unpack(texelFetch(camera, ivec2(0), 0)).z);  // 1 = the phone is still
-  float through = length(gone.xy);                         // did something move through here?
-  for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {   // only if the blocks around agree
-    ivec2 n = clamp(p * ${COLS} / int(size.x) + ivec2(x, y), ivec2(0), ivec2(${COLS - 1}, ${ROWS - 1}));
-    through = min(through, length(unpack(texelFetch(trail, n, 0)).xy));
+  // Which big block is this pixel in? Bend the question with noise, so edges crumble instead of being square.
+  vec2 at = gl_FragCoord.xy * 720. / size.x, crumb = vec2(cloud(at / 13.), cloud(at / 13. + 40.)) - .5;
+  ivec2 big = ivec2((at + crumb * 46.) / ${720 / COLS}.);
+  float quiet = 1. - smoothstep(.4, .6, unpack(texelFetch(camera, ivec2(0), 0)).z);  // 0 = the whole view moves
+  float through = 1e3, heat = 1.;
+  for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {   // did something pass here? Only if the blocks around agree
+    ivec2 n = clamp(big + ivec2(x, y), ivec2(0), ivec2(${COLS - 1}, ${ROWS - 1}));
+    vec3 t = unpack(texelFetch(trail, n, 0));
+    through = min(through, length(t.xy)); heat = min(heat, t.z);
   }
   float object = smoothstep(12., 40., through);
-  float open = max(max(hand.z, smoothstep(5., 9., apart)), object);
+  float open = max(max(hand.z, smoothstep(5., 9., apart)), max(object, heat));
   vec2 jump = floor(v * size.x / 720. + dither);
   if (open == 0.) jump = floor(unpack(texelFetch(rest, ivec2(0), 0)).xy + hand.xy + .5) * size.x / 720.;
 
@@ -418,16 +425,13 @@ void main() {
   y += dy * smoothstep(mix(.16, .05, clear), mix(.4, .12, clear), abs(dy)) * open;
   tint += dt * smoothstep(.08, .2, max(max(abs(dt.r), abs(dt.g)), abs(dt.b))) * .3 * open;   // tint: only a little
   y = mix(y, yFresh, shown * .9);                          // shown: a part that was hidden until now
-  tint = mix(tint, tFresh, shown * mix(.12, .22, quiet));
+  tint = mix(tint, tFresh, shown * .12);
 
-  // Return to normal. Behind a moving hand: soon. When the phone moves: slowly, after a long way.
-  // Everywhere else: after a while (late goes 0 to 1), and only in some soft patches, about half.
-  // Shape comes back faster than colour, so what a hand uncovers is clear but still stained.
-  float wiped = object * quiet, heal = max(wiped * .05, smoothstep(.25, 1., gone.z) * smoothstep(.5, 3., length(near.xy)) * .03 * hand.z);
-  float patchy = 1. - smoothstep(.42, .58, cloud(gl_FragCoord.xy * 720. / size.x / 110.) * .7 + cloud(gl_FragCoord.xy * 720. / size.x / 38.) * .2 + hash(floor(g)) * .1);
-  heal = max(heal, patchy * late * hand.z * .025);
-  y = mix(y, yFresh, heal);
-  tint = mix(tint, tFresh, min(heal, max(wiped * .012, heal * (1. - wiped))));
+  // Where a hand passes, the real scene appears, only while it passes (heat). Its shape comes at once,
+  // its colour stays stained by the old scene; wiping again cleans a bit more. Nothing fades by itself.
+  float heal = quiet * heat;
+  y = mix(y, yFresh, heal * .4);
+  tint = mix(tint, tFresh, heal * .015);
   float grain = heal > 0. ? (hash(vec2(p) + dither * 91.) - .5) / 255. : 0.;   // lets tiny steps add up
 
   vec3 c = from == safe || hand.z < .3 ? y + tint : fresh; // new scenery enters from the edges, once open
@@ -556,11 +560,11 @@ class Engine {
       [this.settled, this.settledSpare] = [this.settledSpare, this.settled];
       this.run('camera', this.cameraSpare, { past: this.camera, moves: this.calm, settled: this.settled, restart: starting });
       [this.camera, this.cameraSpare] = [this.cameraSpare, this.camera];
-      this.run('trail', this.trailSpare, { past: this.trail, moves: this.calm, settled: this.settled, restart: starting, tick: Math.random() });
+      this.run('trail', this.trailSpare, { past: this.trail, moves: this.calm, settled: this.settled, restart: starting });
       [this.trail, this.trailSpare] = [this.trailSpare, this.trail];
       this.count = (this.count || 0) + 1;
       const dither = [this.count * .754877666 % 1, this.count * .569840291 % 1];
-      this.run('melt', this.spare, { old: this.out, now: this.now, before: this.before, moves: this.calm, settled: this.settled, rest: this.rest, trail: this.trail, camera: this.camera, dither, late: Math.min(1, Math.max(0, (this.since / 30 - 5) / 5)) });   // from 5 to 10 seconds
+      this.run('melt', this.spare, { old: this.out, now: this.now, before: this.before, moves: this.calm, settled: this.settled, rest: this.rest, trail: this.trail, camera: this.camera, dither });
       this.keepRest(0, 1, 1);
       [this.out, this.spare] = [this.spare, this.out];
     }
